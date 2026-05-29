@@ -4374,6 +4374,9 @@ class HermesCLI:
         if not text:
             return
 
+        # Accumulate for TTS (before any display-side filtering)
+        self._tts_text_accumulator += text
+
         # When show_reasoning is on and reasoning is still rendering,
         # defer content until the reasoning box closes.  This ensures the
         # reasoning block always appears BEFORE the response in the terminal.
@@ -4514,6 +4517,14 @@ class HermesCLI:
             w = self._scrollback_box_width()
             _cprint(f"{_ACCENT}╰{'─' * (w - 2)}╯{_RST}")
 
+            # Enqueue accumulated text for background TTS playback.
+            # This fires for every response box (intermediate + final),
+            # giving a "podcast-like" experience during multi-tool turns.
+            if self._voice_tts and self._tts_text_accumulator.strip():
+                if "[Interrupted" not in self._tts_text_accumulator:
+                    self._enqueue_tts(self._tts_text_accumulator)
+                    self._tts_text_accumulator = ""
+
     def _reset_stream_state(self) -> None:
         """Reset streaming state before each agent invocation."""
         self._stream_buf = ""
@@ -4529,6 +4540,7 @@ class HermesCLI:
         self._deferred_content = ""
         self._stream_table_buf = []
         self._in_stream_table = False
+        self._tts_text_accumulator = ""
 
     def _slow_command_status(self, command: str) -> str:
         """Return a user-facing status message for slower slash commands."""
@@ -10836,6 +10848,112 @@ class HermesCLI:
                         _cprint(f"{_DIM}Voice auto-restart failed: {e}{_RST}")
                 threading.Thread(target=_restart_recording, daemon=True).start()
 
+    def _start_tts_queue_worker(self) -> None:
+        """Start the TTS pipeline: producer (API) + player (audio) threads."""
+        # Don't restart if both threads are alive
+        producer_alive = self._tts_producer is not None and self._tts_producer.is_alive()
+        player_alive = self._tts_player is not None and self._tts_player.is_alive()
+        if producer_alive and player_alive:
+            return
+        self._tts_queue_stop.clear()
+        if not producer_alive:
+            self._tts_producer = threading.Thread(
+                target=self._tts_producer_loop, daemon=True
+            )
+            self._tts_producer.start()
+        if not player_alive:
+            self._tts_player = threading.Thread(
+                target=self._tts_player_loop, daemon=True
+            )
+            self._tts_player.start()
+
+    def _tts_producer_loop(self) -> None:
+        """Producer: pull text from queue, call TTS API, push audio path to player."""
+        while not self._tts_queue_stop.is_set():
+            try:
+                text = self._tts_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if text is None:
+                self._tts_audio_queue.put(None)  # sentinel for player
+                break
+            try:
+                from tools.tts_tool import text_to_speech_tool
+
+                _tts_dir = os.path.join(tempfile.gettempdir(), "hermes_voice")
+                os.makedirs(_tts_dir, exist_ok=True)
+                _tts_path = os.path.join(
+                    _tts_dir,
+                    f"tts_{time.strftime('%Y%m%d_%H%M%S')}.wav",
+                )
+
+                result_raw = text_to_speech_tool(text=text, output_path=_tts_path)
+                tts_output_path = None
+                if isinstance(result_raw, str):
+                    try:
+                        _tts_result = json.loads(result_raw)
+                        if isinstance(_tts_result, dict) and _tts_result.get("success"):
+                            tts_output_path = _tts_result.get("file_path")
+                    except (ValueError, TypeError):
+                        pass
+
+                if tts_output_path and os.path.isfile(tts_output_path) and os.path.getsize(tts_output_path) > 0:
+                    self._tts_audio_queue.put(tts_output_path)
+            except Exception:
+                pass  # TTS API failure is non-critical
+
+    def _tts_player_loop(self) -> None:
+        """Player: pull audio paths from queue, play, and clean up."""
+        import sounddevice as _sd
+        import numpy as _np
+        import wave as _wave
+
+        while not self._tts_queue_stop.is_set():
+            try:
+                audio_path = self._tts_audio_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if audio_path is None:
+                break  # shutdown sentinel
+            try:
+                with _wave.open(audio_path, "rb") as _wf:
+                    _frames = _wf.readframes(_wf.getnframes())
+                    _audio = _np.frombuffer(_frames, dtype=_np.int16)
+                    _sr = _wf.getframerate()
+                _sd.play(_audio, samplerate=_sr)
+                _dur = len(_audio) / _sr
+                _deadline = time.monotonic() + _dur + 0.3
+                while time.monotonic() < _deadline and not self._tts_queue_stop.is_set():
+                    time.sleep(0.05)
+                _sd.stop()
+            except Exception:
+                pass
+            finally:
+                try:
+                    os.unlink(audio_path)
+                except OSError:
+                    pass
+
+    def _enqueue_tts(self, text: str) -> None:
+        """Enqueue text for background TTS playback (non-blocking)."""
+        if not text or not text.strip():
+            return
+        # Strip markdown for cleaner speech
+        tts_text = text[:4000] if len(text) > 4000 else text
+        tts_text = re.sub(r'```[\s\S]*?```', ' ', tts_text)
+        tts_text = re.sub(r'\[([^\]]+)\]\([^)]+\)', r'\1', tts_text)
+        tts_text = re.sub(r'https?://\S+', '', tts_text)
+        tts_text = re.sub(r'\*\*(.+?)\*\*', r'\1', tts_text)
+        tts_text = re.sub(r'\*(.+?)\*', r'\1', tts_text)
+        tts_text = re.sub(r'`(.+?)`', r'\1', tts_text)
+        tts_text = re.sub(r'^#+\s*', '', tts_text, flags=re.MULTILINE)
+        tts_text = re.sub(r'^\s*[-*]\s+', '', tts_text, flags=re.MULTILINE)
+        tts_text = re.sub(r'---+', '', tts_text)
+        tts_text = re.sub(r'\n{3,}', '\n\n', tts_text)
+        tts_text = tts_text.strip()
+        if tts_text:
+            self._tts_queue.put(tts_text)
+
     def _voice_speak_response_async(self, text: str) -> None:
         """Schedule TTS and mark it pending before continuous recording can restart."""
         if not self._voice_tts or not text:
@@ -10850,6 +10968,10 @@ class HermesCLI:
     def _voice_speak_response(self, text: str):
         """Speak the agent's response aloud using TTS (runs in background thread)."""
         if not self._voice_tts:
+            return
+        # Skip TTS for interrupted messages — they're placeholders, not real responses
+        if "[Interrupted" in text:
+            self._voice_tts_done.set()
             return
         self._voice_tts_done.clear()
         try:
@@ -10875,20 +10997,47 @@ class HermesCLI:
             # Use MP3 output for CLI playback (afplay doesn't handle OGG well).
             # The TTS tool may auto-convert MP3->OGG, but the original MP3 remains.
             os.makedirs(os.path.join(tempfile.gettempdir(), "hermes_voice"), exist_ok=True)
-            mp3_path = os.path.join(
+
+            # Write to temp dir to keep audio_cache clean
+            _tts_path = os.path.join(
                 tempfile.gettempdir(), "hermes_voice",
-                f"tts_{time.strftime('%Y%m%d_%H%M%S')}.mp3",
+                f"tts_{time.strftime('%Y%m%d_%H%M%S')}.wav",
             )
+            result_raw = text_to_speech_tool(text=tts_text, output_path=_tts_path)
 
-            text_to_speech_tool(text=tts_text, output_path=mp3_path)
-
-            # Play the MP3 directly (the TTS tool returns OGG path but MP3 still exists)
-            if os.path.isfile(mp3_path) and os.path.getsize(mp3_path) > 0:
-                play_audio_file(mp3_path)
-                # Clean up
+            # Resolve the actual output file path from the TTS response
+            tts_output_path = None
+            if isinstance(result_raw, str):
                 try:
-                    os.unlink(mp3_path)
-                    ogg_path = mp3_path.rsplit(".", 1)[0] + ".ogg"
+                    import json as _json
+                    _tts_result = _json.loads(result_raw)
+                    if isinstance(_tts_result, dict) and _tts_result.get("success"):
+                        tts_output_path = _tts_result.get("file_path")
+                except (ValueError, TypeError):
+                    pass
+
+            # Play the audio file via sounddevice (works reliably in the
+            # background thread, unlike play_audio_file which may fail to
+            # find the audio libs when running under uv).
+            if tts_output_path and os.path.isfile(tts_output_path) and os.path.getsize(tts_output_path) > 0:
+                import sounddevice as _sd
+                import numpy as _np
+                import wave as _wave
+                try:
+                    with _wave.open(tts_output_path, "rb") as _wf:
+                        _frames = _wf.readframes(_wf.getnframes())
+                        _audio = _np.frombuffer(_frames, dtype=_np.int16)
+                        _sr = _wf.getframerate()
+                    _sd.play(_audio, samplerate=_sr)
+                    _dur = len(_audio) / _sr
+                    time.sleep(_dur + 0.3)
+                    _sd.stop()
+                except Exception:
+                    pass
+                # Always clean up regardless of playback success
+                try:
+                    os.unlink(tts_output_path)
+                    ogg_path = tts_output_path.rsplit(".", 1)[0] + ".ogg"
                     if os.path.isfile(ogg_path):
                         os.unlink(ogg_path)
                 except OSError:
@@ -10975,6 +11124,7 @@ class HermesCLI:
             if voice_config.get("auto_tts", False):
                 with self._voice_lock:
                     self._voice_tts = True
+                self._start_tts_queue_worker()
         except Exception:
             pass
 
@@ -11036,6 +11186,7 @@ class HermesCLI:
         status = "enabled" if self._voice_tts else "disabled"
 
         if self._voice_tts:
+            self._start_tts_queue_worker()
             from tools.tts_tool import check_tts_requirements
             if not check_tts_requirements():
                 _cprint(f"{_DIM}Warning: No TTS provider available. Install edge-tts or set API keys.{_RST}")
@@ -11495,25 +11646,69 @@ class HermesCLI:
             except Exception:
                 pass
 
+    def _stop_tts_playback(self) -> None:
+        """Stop all ongoing TTS playback and clear both queues.
+
+        Called when the user submits new input so old TTS doesn't play
+        over the new conversation.
+        """
+        # Signal both threads to stop
+        self._tts_queue_stop.set()
+        # Stop sounddevice immediately
+        try:
+            import sounddevice as _sd
+            _sd.stop()
+        except Exception:
+            pass
+        # Drain text queue
+        while not self._tts_queue.empty():
+            try:
+                self._tts_queue.get_nowait()
+            except queue.Empty:
+                break
+        # Drain audio queue and clean up pending files
+        while not self._tts_audio_queue.empty():
+            try:
+                audio_path = self._tts_audio_queue.get_nowait()
+                if audio_path and isinstance(audio_path, str):
+                    try:
+                        os.unlink(audio_path)
+                    except OSError:
+                        pass
+            except queue.Empty:
+                break
+        # Wait for both threads to finish
+        if self._tts_producer is not None and self._tts_producer.is_alive():
+            self._tts_producer.join(timeout=1.0)
+        if self._tts_player is not None and self._tts_player.is_alive():
+            self._tts_player.join(timeout=1.0)
+        # Restart both threads so they're ready for new TTS items
+        if self._voice_tts:
+            self._start_tts_queue_worker()
+
     def chat(self, message, images: list = None) -> Optional[str]:
         """
         Send a message to the agent and get a response.
-        
+
         Handles streaming output, interrupt detection (user typing while agent
         is working), and re-queueing of interrupted messages.
-        
+
         Uses a dedicated _interrupt_queue (separate from _pending_input) to avoid
         race conditions between the process_loop and interrupt monitoring. Messages
         typed while the agent is running go to _interrupt_queue; messages typed while
         idle go to _pending_input.
-        
+
         Args:
             message: The user's message (str or multimodal content list)
             images: Optional list of Path objects for attached images
-            
+
         Returns:
             The agent's response, or None on error
         """
+        # Stop any ongoing TTS playback from the previous turn so the new
+        # conversation starts cleanly without old speech overlapping.
+        self._stop_tts_playback()
+
         # Single-query and direct chat callers do not go through run(), so
         # register secure secret capture here as well.
         set_secret_capture_callback(self._secret_capture_callback)
@@ -12039,9 +12234,12 @@ class HermesCLI:
                         f"response may be incomplete{_RST}"
                     )
 
-            # Speak response aloud if voice TTS is enabled
-            # Skip batch TTS when streaming TTS already handled it
-            if self._voice_tts and response and not use_streaming_tts:
+            # Speak response aloud if voice TTS is enabled.
+            # Skip batch TTS when:
+            # - streaming TTS (ElevenLabs) already handled it, OR
+            # - the response was already streamed (enqueued via _flush_stream)
+            _already_streamed = locals().get("already_streamed", False)
+            if self._voice_tts and response and not use_streaming_tts and not _already_streamed:
                 self._voice_speak_response_async(response)
 
 
@@ -12555,6 +12753,31 @@ class HermesCLI:
         self._voice_continuous = False  # Whether to auto-restart after agent responds
         self._voice_tts_done = threading.Event()  # Signals TTS playback finished
         self._voice_tts_done.set()  # Initially "done" (no TTS pending)
+
+        # Background TTS queue for streaming intermediate + final responses.
+        # Two-stage pipeline: producer (API) and player (audio) run in parallel.
+        # API calls are preemptive — while audio N plays, audio N+1 is already
+        # being generated. Only playback is serialized (speaker is single-output).
+        self._tts_queue: queue.Queue = queue.Queue()          # text → producer
+        self._tts_audio_queue: queue.Queue = queue.Queue()   # audio path → player
+        self._tts_producer: Optional[threading.Thread] = None
+        self._tts_player: Optional[threading.Thread] = None
+        self._tts_queue_stop = threading.Event()
+        self._tts_text_accumulator: str = ""  # accumulates text per response box
+
+        # Auto-enable TTS output on startup when voice.auto_tts is set,
+        # without requiring full voice mode (microphone). This lets users
+        # get TTS playback on every agent response from the start.
+        try:
+            from hermes_cli.config import load_config as _startup_load_config
+            _raw_voice = _startup_load_config().get("voice")
+            _voice_cfg = _raw_voice if isinstance(_raw_voice, dict) else {}
+            if _voice_cfg.get("auto_tts", False):
+                self._voice_tts = True
+                self._start_tts_queue_worker()
+                self._console_print("[dim #6b7684]🔊 TTS auto-enabled (voice.auto_tts)[/]")
+        except Exception:
+            pass
 
         if os.environ.get("HERMES_DEFER_AGENT_STARTUP") != "1":
             self._install_tool_callbacks()

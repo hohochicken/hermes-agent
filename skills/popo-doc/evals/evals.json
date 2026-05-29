@@ -1,0 +1,41 @@
+{
+  "skill_name": "popo-doc",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "帮我创建一个项目周报文档",
+      "expected_output": "应调用popo_doc_create_doc(docType=1, title=项目周报)创建POPO文档。创建成功后若环境有save_artifact工具则保存产物链接。返回文档URL给用户",
+      "files": []
+    },
+    {
+      "id": 2,
+      "prompt": "搜索一下最近的季度总结报告",
+      "expected_output": "应调用popo_doc_search_doc(query=季度总结报告)进行语义搜索，直接传原始query不做改写。返回匹配的文档列表（标题、URL、类型）",
+      "files": []
+    },
+    {
+      "id": 3,
+      "prompt": "帮我建一个多维表来管理项目任务，需要任务名称、状态和截止日期字段",
+      "expected_output": "应执行工作流5：(1)popo_doc_create_doc(docType=9)创建多维表 (2)popo_doc_datasheet_create创建数据表（含3个字段：任务名称type=1、状态type=3含选项、截止日期type=5） (3)确认创建成功后查出并删除默认数据表和默认仪表盘 (4)popo_doc_field_list获取fieldId。写入记录时key必须用fieldId不用字段名",
+      "files": []
+    },
+    {
+      "id": 4,
+      "prompt": "看看这个链接里写了什么 https://docs.popo.netease.com/doc/abc123",
+      "expected_output": "应识别docs.popo.netease.com域名触发此skill。调用popo_doc_get_doc_detail(docIdOrUrl=https://docs.popo.netease.com/doc/abc123)获取文档内容和详情。返回的content是自定义HTML格式",
+      "files": []
+    },
+    {
+      "id": 5,
+      "prompt": "在表格A1到B3写入销售数据",
+      "expected_output": "应使用popo_doc_execute_table工具：(1)先用workbook.getFullData获取sheetId (2)再用sheet.batchSetCells批量写入单元格数据。不应使用popo_doc_update_doc（那是POPO文档的操作）",
+      "files": []
+    },
+    {
+      "id": 6,
+      "prompt": "帮我在多维表里找所有状态为已完成的任务",
+      "expected_output": "应执行工作流6的筛选路径：(1)popo_doc_datasheet_list获取datasheetId (2)popo_doc_field_list获取fieldId (3)popo_doc_record_filter用filterInfo按条件筛选，不应使用popo_doc_record_page（那是无条件浏览）",
+      "files": []
+    }
+  ]
+}

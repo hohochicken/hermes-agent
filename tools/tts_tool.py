@@ -7,6 +7,7 @@ Built-in TTS providers:
 - ElevenLabs (premium): High-quality voices, needs ELEVENLABS_API_KEY
 - OpenAI TTS: Good quality, needs OPENAI_API_KEY
 - MiniMax TTS: High-quality with voice cloning, needs MINIMAX_API_KEY
+- Xiaomi MiMo TTS: V2.5-TTS with voice cloning & style control, needs XIAOMI_API_KEY
 - Mistral (Voxtral TTS): Multilingual, native Opus, needs MISTRAL_API_KEY
 - Google Gemini TTS: Controllable, 30 prebuilt voices, needs GEMINI_API_KEY
 - xAI TTS: Grok voices, uses xAI Grok OAuth credentials or XAI_API_KEY
@@ -177,6 +178,11 @@ GEMINI_TTS_SAMPLE_RATE = 24000
 GEMINI_TTS_CHANNELS = 1
 GEMINI_TTS_SAMPLE_WIDTH = 2  # 16-bit PCM (L16)
 
+# Xiaomi MiMo TTS (uses /v1/chat/completions, not /v1/audio/speech)
+DEFAULT_MIMO_TTS_MODEL = "mimo-v2.5-tts"
+DEFAULT_MIMO_TTS_VOICE = "mimo_default"
+DEFAULT_MIMO_TTS_BASE_URL = "https://api.xiaomimimo.com/v1"
+
 def _get_default_output_dir() -> str:
     from hermes_constants import get_hermes_dir
     return str(get_hermes_dir("cache/audio", "audio_cache"))
@@ -201,6 +207,7 @@ PROVIDER_MAX_TEXT_LENGTH: Dict[str, int] = {
     "neutts": 2000,       # local model, quality falls off on long text
     "kittentts": 2000,    # local 25MB model
     "piper": 5000,        # local VITS model, phoneme-based; practical cap
+    "mimo": 5000,         # Xiaomi MiMo-V2.5-TTS; conservative, no published per-request cap
 }
 
 # ElevenLabs caps vary by model_id. https://elevenlabs.io/docs/overview/models
@@ -347,6 +354,7 @@ BUILTIN_TTS_PROVIDERS = frozenset({
     "neutts",
     "kittentts",
     "piper",
+    "mimo",
 })
 
 DEFAULT_COMMAND_TTS_TIMEOUT_SECONDS = 120
@@ -1288,6 +1296,84 @@ def _generate_minimax_tts(text: str, output_path: str, tts_config: Dict[str, Any
 
 
 # ===========================================================================
+# Provider: Xiaomi MiMo V2.5 TTS
+# ===========================================================================
+def _generate_mimo_tts(text: str, output_path: str, tts_config: Dict[str, Any]) -> str:
+    """Generate audio using Xiaomi MiMo-V2.5-TTS via chat/completions API.
+
+    MiMo TTS uses the OpenAI-compatible ``/v1/chat/completions`` endpoint
+    (not ``/v1/audio/speech``), so it cannot reuse the OpenAI TTS provider.
+
+    The synthesised text **must** live in the ``assistant`` message; style
+    / tone instructions go in the ``user`` message.  Audio is returned as
+    base64-encoded WAV in ``choices[0].message.audio.data``.
+
+    Authentication uses the ``api-key`` header (not ``Authorization: Bearer``).
+    The API key is read from the ``XIAOMI_API_KEY`` env var, which Hermes
+    already uses for MiMo LLM access.
+    """
+    import base64
+    import requests
+
+    api_key = (get_env_value("XIAOMI_API_KEY") or "").strip()
+    if not api_key:
+        raise ValueError(
+            "XIAOMI_API_KEY not set. Get one at https://platform.xiaomimimo.com"
+        )
+
+    mimo_config = tts_config.get("mimo", {})
+    model = mimo_config.get("model", DEFAULT_MIMO_TTS_MODEL)
+    voice = mimo_config.get("voice", DEFAULT_MIMO_TTS_VOICE)
+    base_url = mimo_config.get(
+        "base_url",
+        get_env_value("XIAOMI_BASE_URL") or DEFAULT_MIMO_TTS_BASE_URL,
+    ).rstrip("/")
+    style = mimo_config.get("style", "")
+
+    url = f"{base_url}/chat/completions"
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {api_key}",
+    }
+
+    messages = []
+    if style:
+        messages.append({"role": "user", "content": style})
+    messages.append({"role": "assistant", "content": text})
+
+    payload = {
+        "model": model,
+        "messages": messages,
+        "audio": {
+            "format": "wav",
+            "voice": voice,
+        },
+    }
+
+    response = requests.post(url, json=payload, headers=headers, timeout=120)
+    response.raise_for_status()
+
+    result = response.json()
+    choices = result.get("choices", [])
+    if not choices:
+        raise RuntimeError("MiMo TTS returned empty choices array")
+
+    audio_data = (
+        choices[0]
+        .get("message", {})
+        .get("audio", {})
+        .get("data", "")
+    )
+    if not audio_data:
+        raise RuntimeError("MiMo TTS returned no audio data")
+
+    audio_bytes = base64.b64decode(audio_data)
+    with open(output_path, "wb") as f:
+        f.write(audio_bytes)
+    return output_path
+
+
+# ===========================================================================
 # Provider: Mistral (Voxtral TTS)
 # ===========================================================================
 def _generate_mistral_tts(text: str, output_path: str, tts_config: Dict[str, Any]) -> str:
@@ -1906,6 +1992,8 @@ def text_to_speech_tool(
         # otherwise fall back to .mp3 (Edge TTS will attempt ffmpeg conversion later).
         elif want_opus and provider in {"openai", "elevenlabs", "mistral", "gemini"}:
             file_path = out_dir / f"tts_{timestamp}.ogg"
+        elif provider == "mimo":
+            file_path = out_dir / f"tts_{timestamp}.wav"
         else:
             file_path = out_dir / f"tts_{timestamp}.mp3"
 
@@ -2025,6 +2113,10 @@ def text_to_speech_tool(
             logger.info("Generating speech with Piper (local)...")
             _generate_piper_tts(text, file_str, tts_config)
 
+        elif provider == "mimo":
+            logger.info("Generating speech with Xiaomi MiMo TTS...")
+            _generate_mimo_tts(text, file_str, tts_config)
+
         else:
             # Default: Edge TTS (free), with NeuTTS as local fallback
             edge_available = True
@@ -2090,7 +2182,7 @@ def text_to_speech_tool(
                 voice_compatible = file_str.endswith(".ogg")
         elif (
             want_opus
-            and provider in {"edge", "neutts", "minimax", "xai", "kittentts", "piper"}
+            and provider in {"edge", "neutts", "minimax", "xai", "kittentts", "piper", "mimo"}
             and not file_str.endswith(".ogg")
         ):
             opus_path = _convert_to_opus(file_str)
@@ -2168,6 +2260,8 @@ def check_tts_requirements() -> bool:
     except ImportError:
         pass
     if get_env_value("MINIMAX_API_KEY"):
+        return True
+    if get_env_value("XIAOMI_API_KEY"):
         return True
     try:
         from tools.xai_http import resolve_xai_http_credentials
@@ -2487,6 +2581,7 @@ if __name__ == "__main__":
         f"{'set' if resolve_openai_audio_api_key() else 'not set (VOICE_TOOLS_OPENAI_KEY or OPENAI_API_KEY)'}"
     )
     print(f"  MiniMax:    {'API key set' if get_env_value('MINIMAX_API_KEY') else 'not set (MINIMAX_API_KEY)'}")
+    print(f"  MiMo:      {'API key set' if get_env_value('XIAOMI_API_KEY') else 'not set (XIAOMI_API_KEY)'}")
     print(f"  Piper:      {'installed' if _check_piper_available() else 'not installed (pip install piper-tts)'}")
     print(f"  ffmpeg:     {'✅ found' if _has_ffmpeg() else '❌ not found (needed for Telegram Opus)'}")
     print(f"\n  Output dir: {DEFAULT_OUTPUT_DIR}")
